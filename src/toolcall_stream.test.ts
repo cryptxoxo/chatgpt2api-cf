@@ -43,6 +43,60 @@ describe('ToolCallStreamDetector', () => {
     expect(r.toolCalls![0].name).toBe('get_weather');
   });
 
+  // Guards [audit:stream-bare-fence-toolcall-flushed]: the non-stream parser
+  // accepts a bare ``` fence (no "json" tag), so the streaming detector must
+  // accept it too or the same reply is a tool call without streaming and plain
+  // content with it.
+  it('detects a bare ``` fenced tool call', () => {
+    const d = new ToolCallStreamDetector();
+    const r = d.feed('```\n' + singleToolCall + '\n```');
+    expect(r.decision).toBe('emit_tool_calls');
+    expect(r.toolCalls).toEqual([{ name: 'get_weather', arguments: '{"city":"Tokyo"}' }]);
+  });
+
+  it('buffers a bare fence split across snapshots and still emits tool_calls', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('`')).toEqual({ decision: 'buffer' });
+    expect(d.feed('``')).toEqual({ decision: 'buffer' });
+    expect(d.feed('```')).toEqual({ decision: 'buffer' });
+    expect(d.feed('```\n')).toEqual({ decision: 'buffer' });
+    expect(d.feed('```\n{"tool_calls":[{"na')).toEqual({ decision: 'buffer' });
+    const r = d.feed('```\n' + singleToolCall + '\n```');
+    expect(r.decision).toBe('emit_tool_calls');
+  });
+
+  it('buffers a ```json opener split across snapshots', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('```j')).toEqual({ decision: 'buffer' });
+    expect(d.feed('```js')).toEqual({ decision: 'buffer' });
+    expect(d.feed('```json\n{"tool_c')).toEqual({ decision: 'buffer' });
+    expect(d.feed(fenced).decision).toBe('emit_tool_calls');
+  });
+
+  it('does not misclassify a bare-fenced non-tool JSON as a call', () => {
+    const d = new ToolCallStreamDetector();
+    const text = '```\n{"answer":42}\n```';
+    expect(d.feed(text)).toEqual({ decision: 'buffer' });
+    expect(d.finalize()).toEqual({ decision: 'flush', text });
+  });
+
+  it('flushes a bare fence whose first content line is not JSON', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('```\nhello\n```').decision).toBe('flush');
+  });
+
+  it('flushes a language-tagged code fence immediately', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('```python\nprint(1)\n```').decision).toBe('flush');
+    const js = new ToolCallStreamDetector();
+    expect(js.feed('```js\nconst x = 1;\n```').decision).toBe('flush');
+  });
+
+  it('flushes inline code that starts with a single backtick', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('`code` is inline').decision).toBe('flush');
+  });
+
   it('converts an oversize buffer to flush (sticky)', () => {
     const big = '{' + 'x'.repeat(DEFAULT_MAX_TOOLCALL_BUFFER + 10);
     const d = new ToolCallStreamDetector();
@@ -117,6 +171,15 @@ describe('ToolCallStreamState', () => {
     const chunks = st.feed(fenced);
     expect(chunks.length).toBe(1);
     expect(chunks[0].delta!.tool_calls![0].function.name).toBe('get_weather');
+  });
+
+  it('handles bare-fenced tool calls end to end', () => {
+    const st = new ToolCallStreamState();
+    expect(st.feed('```\n{"tool_calls":[{"na')).toEqual([]);
+    const chunks = st.feed('```\n' + singleToolCall + '\n```');
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].delta!.tool_calls![0].function.name).toBe('get_weather');
+    expect(st.finishReason()).toBe('tool_calls');
   });
 });
 
@@ -210,5 +273,57 @@ describe('ToolCallStreamState single-call mode', () => {
     const chunks = st.feed(singleToolCall);
     expect(chunks.length).toBe(1);
     expect(chunks[0].delta!.tool_calls![0].function.name).toBe('get_weather');
+  });
+});
+
+// [audit:stream-large-toolcall-flushed] The stream detector's hold window must
+// match the non-stream parser's limit (MAX_PARSE_LENGTH), otherwise a tool call
+// whose arguments exceed the small window is flushed as plain content and the
+// client never executes it.
+describe('ToolCallStreamDetector large tool calls', () => {
+  const largeCall = (n: number) =>
+    JSON.stringify({ tool_calls: [{ name: 'write_file', arguments: { path: '/tmp/a', content: 'x'.repeat(n) } }] });
+
+  it('emits a complete tool call larger than the old 1200-char window', () => {
+    const call = largeCall(3000);
+    expect(call.length).toBeGreaterThan(1200);
+    expect(call.length).toBeLessThanOrEqual(8000);
+    const d = new ToolCallStreamDetector();
+    const r = d.feed(call);
+    expect(r.decision).toBe('emit_tool_calls');
+    expect(r.toolCalls![0].name).toBe('write_file');
+  });
+
+  it('keeps buffering an incomplete large tool-call prefix instead of flushing it', () => {
+    const call = largeCall(3000);
+    const d = new ToolCallStreamDetector();
+    const prefix = call.slice(0, 1300);
+    expect(prefix.length).toBeGreaterThan(1200);
+    expect(d.feed(prefix)).toEqual({ decision: 'buffer' });
+    expect(d.feed(call).decision).toBe('emit_tool_calls');
+  });
+
+  it('still flushes a payload beyond the parser limit', () => {
+    const call = largeCall(8100);
+    expect(call.length).toBeGreaterThan(8000);
+    const d = new ToolCallStreamDetector();
+    expect(d.feed(call).decision).toBe('flush');
+  });
+});
+
+describe('ToolCallStreamState large tool calls', () => {
+  it('streams a large call as tool_calls, never as content', () => {
+    const call = JSON.stringify({
+      tool_calls: [{ name: 'write_file', arguments: { path: '/tmp/a', content: 'y'.repeat(3000) } }],
+    });
+    const st = new ToolCallStreamState();
+    expect(st.feed(call.slice(0, 1300))).toEqual([]);
+    const chunks = st.feed(call);
+    expect(chunks).toHaveLength(1);
+    const tc = chunks[0].delta!.tool_calls![0];
+    expect(tc.function.name).toBe('write_file');
+    expect(tc.function.arguments.length).toBeGreaterThan(3000);
+    expect(st.finishReason()).toBe('tool_calls');
+    expect(st.finalize()).toEqual([]);
   });
 });

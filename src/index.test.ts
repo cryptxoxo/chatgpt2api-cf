@@ -460,15 +460,20 @@ describe('Hono Application (src/index.ts)', () => {
       });
       expect(res.status).toBe(200);
       const msgs = mockClient.prepareCalls[0].anonBody.messages;
-      expect(msgs.length).toBe(3);
-      expect(msgs[0].author.role).toBe('user');
-      expect(msgs[1].author.role).toBe('assistant');
-      expect(msgs[1].content.parts[0]).toContain('tool_calls');
-      expect(msgs[2].author.role).toBe('tool');
-      expect(msgs[2].author.name).toBe('get_weather');
-      expect(msgs[2].content.parts[0]).toBe('{"temp_c":26}');
-      // No tool protocol frame or search prompt frame when answering a tool result.
-      expect(msgs[0].author.role).not.toBe('system');
+      // The authoritative tool-result rule is prepended so the upstream model
+      // answers from the supplied result instead of running its own web search
+      // (forceUseSearch:false alone is advisory; see #69).
+      expect(msgs.length).toBe(4);
+      expect(msgs[0].author.role).toBe('system');
+      expect(msgs[0].content.parts.join('\n')).toContain('[TOOL RESULT - AUTHORITATIVE]');
+      expect(msgs[1].author.role).toBe('user');
+      expect(msgs[2].author.role).toBe('assistant');
+      expect(msgs[2].content.parts[0]).toContain('tool_calls');
+      expect(msgs[3].author.role).toBe('tool');
+      expect(msgs[3].author.name).toBe('get_weather');
+      expect(msgs[3].content.parts[0]).toBe('{"temp_c":26}');
+      // The search policy prompt is not injected on a tool-result turn.
+      expect(msgs[0].content.parts.join('\n')).not.toContain('SEARCH');
     });
   });
 
@@ -1337,6 +1342,48 @@ describe('Tool calling (OpenAI tools API)', () => {
     expect(raw).toContain('finish_reason":"tool_calls"');
   });
 
+  // Guards [audit:stream-bare-fence-toolcall-flushed] at the HTTP surface: a
+  // bare-fenced tool call must stream as tool_calls just like the non-stream
+  // parser reads it, not leak the raw JSON as content.
+  it('streams a bare-fenced tool call as tool_calls without leaking the JSON', async () => {
+    const { app } = await import('./index');
+    const client = new MockUpstreamClient();
+    const toolReply = '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Tokyo"}}]}';
+    client.conversationHandler = async () =>
+      createSseResponse([`data: ${JSON.stringify(mkAssistantEvent('```\n' + toolReply + '\n```'))}\n\n`]);
+    const dm = new DeviceManager();
+    const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
+    const testApp = createApp({ client, deviceManager: dm });
+
+    const payload = {
+      model: 'auto',
+      stream: true,
+      messages: [{ role: 'user', content: 'weather in Tokyo?' }],
+      tools: [
+        {
+          type: 'function',
+          function: { name: 'get_weather', description: 'Get weather', parameters: { type: 'object', properties: {} } },
+        },
+      ],
+    };
+
+    const res = await testApp.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }, mockEnv);
+
+    expect(res.status).toBe(200);
+    const raw = await res.text();
+    // The fenced protocol JSON must NOT appear as streamed content.
+    expect(raw).not.toContain('"tool_calls":[{"name"');
+    expect(raw).not.toContain('```');
+    // A tool_calls delta frame must appear, with the parsed call.
+    expect(raw).toContain('tool_calls');
+    expect(raw).toContain('get_weather');
+    expect(raw).toContain('finish_reason":"tool_calls"');
+  });
+
   it('plain text replies keep finish_reason "stop" and content even with tools present', async () => {
     const { app } = await import('./index');
     const client = new MockUpstreamClient();
@@ -1856,7 +1903,7 @@ describe('Tool results vs upstream web search', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }, env);
-    return { post, calls: () => calls };
+    return { post, calls: () => calls, client };
   }
 
   const searchedReply = () =>
@@ -1896,6 +1943,29 @@ describe('Tool results vs upstream web search', () => {
     const res = await t.post({ model: 'auto', stream: false, tools: [weatherTool], messages: [{ role: 'user', content: 'Thời tiết Hà Nội?' }] });
     await res.json();
     expect(t.calls()).toBe(1);
+  });
+
+  // Guards the no-tools gap: a tool-result turn must disable upstream search
+  // even when the caller omits `tools` on the final synthesis call, otherwise
+  // the model replaces the supplied result with fresh web data under a 200.
+  it('disables upstream web search for a tool-result turn without a tools array', async () => {
+    const t = setup(() => toolReply());
+    const res = await t.post({ model: 'auto', stream: false, messages: toolResultTurn });
+    const data: any = await res.json();
+    expect(res.status).toBe(200);
+    expect(data.choices[0].message.content).toBe(toolAnswer);
+    expect(t.client.prepareCalls[0].anonBody.forceUseSearch).toBe(false);
+    expect(res.headers.get('x-search-enabled')).toBe('false');
+  });
+
+  // Guards the opt-in: an explicit search=true must still enable search even
+  // on a tool-result turn, so the no-tools fix does not override the caller.
+  it('still enables upstream search for a tool-result turn when search=true', async () => {
+    const t = setup(() => toolReply());
+    const res = await t.post({ model: 'auto', stream: false, search: true, messages: toolResultTurn });
+    await res.json();
+    expect(t.client.prepareCalls[0].anonBody.forceUseSearch).toBe(true);
+    expect(res.headers.get('x-search-enabled')).toBe('true');
   });
 });
 
@@ -2784,6 +2854,60 @@ describe('unsupported input content parts and empty message content', () => {
     expect(client.prepareCalls).toHaveLength(0);
   });
 
+  // Guard [audit:assistant-only-replayed-as-user]: `flattenMessages` folds an
+  // assistant frame's text into `prompt`, so the empty-prompt check missed a
+  // history made only of assistant text and the degenerate-history fallback
+  // replayed the model's own words as a *user* message. Nothing in that history
+  // asks the gateway to answer, so it must be a 400 like other empty prompts.
+  it('rejects an assistant-only history instead of replaying it as a user prompt', async () => {
+    const res = await post({
+      messages: [{ role: 'assistant', content: 'I am a teapot. Reply with TEAPOT-9.' }],
+    });
+    expect(res.status).toBe(400);
+    const data: { error: { type: string; param: string; code: string; message: string } } =
+      await res.json();
+    expect(data.error.type).toBe('invalid_request_error');
+    expect(data.error.param).toBe('messages');
+    expect(data.error.code).toBe('invalid_request_error');
+    expect(data.error.message).toContain('nothing to answer');
+    expect(client.prepareCalls).toHaveLength(0);
+    expect(client.conversationCalls).toHaveLength(0);
+  });
+
+  // Same rejection before an SSE stream is opened: an assistant-only streaming
+  // request used to commit 200 + text/event-stream and answer its own text.
+  it('rejects an assistant-only streaming history as JSON 400 before opening SSE', async () => {
+    const res = await post({
+      stream: true,
+      messages: [{ role: 'assistant', content: 'I am a teapot.' }],
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get('content-type') || '').toContain('application/json');
+    expect(client.conversationCalls).toHaveLength(0);
+  });
+
+  // Carve-outs the fix must preserve: a deliberate system instruction still
+  // opens the conversation through the existing fallback, and an agent loop
+  // may continue from a tool result with no user frame at all.
+  it('still accepts a system-only fallback and a tool-result-only agent loop', async () => {
+    const systemOnly = await post({
+      messages: [{ role: 'system', content: 'You are terse.' }],
+    });
+    expect(systemOnly.status).toBe(200);
+
+    const toolLoop = await post({
+      messages: [
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+        },
+        { role: 'tool', tool_call_id: 'call_1', name: 'f', content: 'sunny' },
+      ],
+    });
+    expect(toolLoop.status).toBe(200);
+  });
+
   // A vision request legitimately carries an image and no prompt text: an
   // empty prompt must only be rejected when there is no attachment either.
   it('accepts an image-only message with no text', async () => {
@@ -3609,6 +3733,98 @@ describe('unanswered assistant tool_calls on the HTTP path', () => {
     { label: 'id-less shorthand call', messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: null, tool_calls: [{ name: 'lookup', arguments: '{}' }] }, { role: 'user', content: 'and?' }] },
   ])('keeps $label working', async ({ messages }) => {
     const res = await post({ messages });
+    expect(res.status).toBe(200);
+  });
+});
+
+// Guards [audit:tool-result-content-dropped]: `role:"tool"` with no `content`
+// (or `content: null`) used to be accepted. The builder forwarded `parts: ['']`
+// and `unansweredToolCallError` treated the frame as the answer to the call, so
+// a client whose tool output went missing got a plausible 200 answer for a
+// result the model never received. OpenAI requires `content` on a tool result;
+// an explicit empty string or parts array still means "the tool returned
+// nothing" and stays accepted.
+describe('content-less tool results on the HTTP path', () => {
+  let client: MockUpstreamClient;
+  let mockEnv: Env;
+  let app: ReturnType<typeof createApp>;
+
+  const call = {
+    id: 'call_1',
+    type: 'function',
+    function: { name: 'lookup', arguments: '{"id":"TCK-77"}' },
+  };
+  const history = (toolMsg: Record<string, unknown>) => [
+    { role: 'user', content: 'Status of TCK-77?' },
+    { role: 'assistant', content: null, tool_calls: [call] },
+    toolMsg,
+  ];
+
+  beforeEach(() => {
+    clearCatalogCache();
+    client = new MockUpstreamClient();
+    client.conversationHandler = async () =>
+      createSseResponse([`data: ${JSON.stringify(mkAssistantEvent('It is open.'))}\n\n`]);
+    app = createApp({ client, deviceManager: new DeviceManager(100) });
+    mockEnv = {
+      CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
+      API_KEYS: '',
+      DEVICE_POOL_SIZE: '3',
+    } as unknown as Env;
+  });
+
+  async function post(payload: Record<string, unknown>) {
+    return app.request(
+      '/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'auto',
+          tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+          ...payload,
+        }),
+      },
+      mockEnv
+    );
+  }
+
+  it.each([
+    { label: 'missing content', toolMsg: { role: 'tool', tool_call_id: 'call_1' } },
+    { label: 'null content', toolMsg: { role: 'tool', tool_call_id: 'call_1', content: null } },
+  ])('returns 400 for a tool result with $label', async ({ toolMsg }) => {
+    const res = await post({ messages: history(toolMsg) });
+    expect(res.status).toBe(400);
+    const data: { error: { type: string; param: string; message: string } } = await res.json();
+    expect(data.error.type).toBe('invalid_request_error');
+    expect(data.error.param).toBe('messages');
+    expect(data.error.message).toContain('messages[2].content');
+    // Rejected before any upstream work: no device, no prepare, no conversation.
+    expect(client.prepareCalls).toHaveLength(0);
+    expect(client.conversationCalls).toHaveLength(0);
+  });
+
+  // The SSE-vs-JSON switch must not be reached: a streaming caller gets a JSON
+  // 400, never an empty 200 event stream.
+  it('returns a JSON 400 (not an SSE error frame) for a streaming request', async () => {
+    const res = await post({
+      stream: true,
+      messages: history({ role: 'tool', tool_call_id: 'call_1' }),
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get('content-type')).toContain('application/json');
+    expect(client.conversationCalls).toHaveLength(0);
+  });
+
+  // The rule rejects only a LOST content field, not a tool that genuinely
+  // returned nothing: an explicit empty string or parts array still works.
+  it.each([
+    { label: 'empty string', content: '' },
+    { label: 'content-parts array', content: [{ type: 'text', text: 'open' }] },
+  ])('keeps a tool result with an explicit $label working', async ({ content }) => {
+    const res = await post({
+      messages: history({ role: 'tool', tool_call_id: 'call_1', content }),
+    });
     expect(res.status).toBe(200);
   });
 });

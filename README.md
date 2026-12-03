@@ -44,7 +44,7 @@
 - **📋 Live Model Catalog**: `GET /v1/models` proxies the real anonymous catalog from upstream (`GET backend-anon/models`): `gpt-5-5`, `gpt-5-6`, `gpt-5-3-mini`, `gpt-5-5-mini`, `gpt-5-6-mini`, `auto`. Cached 1h in KV; falls back to `["auto"]` if upstream is unreachable. **No name mapping** — the slug you request is passed through verbatim, so you can select `gpt-5-6` or a cheaper mini yourself.
 - **🔎 Web Search ON by Default**: Requests are sent with `forceUseSearch: true`; citations auto-format as Markdown links. Per-request opt-out: `"search": false`.
 - **🖼 Anonymous Image Understanding**: OpenAI `image_url` / `input_image` parts (data URLs or http(s) URLs) are transparently re-uploaded to the upstream anonymous file pipeline and attached as `image_asset_pointer` parts — no login required. Multi-image and streaming supported.
-- **🛠 OpenAI Tool Calling (function calling)**: pass standard `tools` definitions; the gateway compiles them into the upstream protocol, parses model tool-call replies, and returns assistant `tool_calls` with `finish_reason: "tool_calls"` (streaming deltas included). Feed results back as `role: "tool"` messages for the next turn. A tool result is authoritative: if the model runs its own web search instead, that turn is retried unless the request set `"search": true`.
+- **🛠 OpenAI Tool Calling (function calling)**: pass standard `tools` definitions; the gateway compiles them into the upstream protocol, parses model tool-call replies, and returns assistant `tool_calls` with `finish_reason: "tool_calls"` (streaming deltas included). Feed results back as `role: "tool"` messages for the next turn. A tool result is authoritative: web search is disabled for a turn whose last message is a `role: "tool"` result (even when that final synthesis turn omits `tools`), and if the model runs its own search anyway the turn is retried — unless the request set `"search": true`.
 - **📍 Configurable Placement / Egress Region**: `wrangler.jsonc` ships with `"placement": { "region": "aws:us-west-2" }` so the Worker executes in the US regardless of where the client connects from (fixes regional 403 blocks, e.g. requests received at HK edge).
 
 ---
@@ -368,6 +368,11 @@ replies with an ordinary JSON document (leading `{`, no `tool_calls`), the strea
 flushing that held text as a `delta.content` frame. Tool-call detection withholds text only
 while it could still resolve into the tool-call convention; the turn-end drain guarantees a
 reply is never swallowed by that buffer.
+
+A tool call wrapped in a code fence is recognized in both modes, whether the fence is ` ```json `
+or a bare ` ``` ` (no language tag). A fence with any other tag (` ```python `, ` ```js `, …) is
+ordinary content and streams without being held. This keeps the streaming detector in lockstep
+with the non-stream parser, which has always accepted both fence forms.
 
 `tool_choice` handling:
 
