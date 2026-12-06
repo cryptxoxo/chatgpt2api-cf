@@ -10,6 +10,7 @@ import {
   resolveMaxDeviceUses,
 } from './device';
 import { extractMessageText, flattenMessages, lastUserMessageText, SEARCH_SYSTEM_PROMPT } from './translate';
+import { isTruncatedToolCallPrefix } from './toolcall';
 import {
   buildAnonRequestBodyWithTools,
   normalizeToolDefinitions,
@@ -590,6 +591,23 @@ export function toolChoiceError(req: ChatCompletionRequest): string | null {
 }
 
 /**
+ * True when the caller's own `max_tokens` cap cut the attempt before it could
+ * carry a usable answer: the finish reason is "length" and what survived is
+ * either nothing or the interrupted tool-call carrier itself. Retrying such an
+ * attempt re-applies the same cap, so it can only reproduce the truncation —
+ * while burning four more full upstream generations, device quota, and tens of
+ * seconds of latency (a 10s client read timeout never sees the reply).
+ */
+export function isLimitCutCarrier(
+  finish: string | null | undefined,
+  visibleText: string
+): boolean {
+  if (finish !== 'length') return false;
+  const text = visibleText.trim();
+  return text === '' || isTruncatedToolCallPrefix(text);
+}
+
+/**
  * True when a completion breaks the request's tool contract: the model neither
  * called a tool nor produced an acceptable plain answer. A refusal-looking
  * reply always qualifies; so does a reply with no visible text at all, which
@@ -1136,7 +1154,11 @@ async function pipeOpenAIStreamRetrying(
     const primarySignals = sp.signals();
     const contractViolated = violatesToolContract(req, bufferedCompletion, sp.usedWebSearch);
 
-    if (contractViolated && attempt < MAX_STREAM_ATTEMPTS - 1) {
+    if (
+      contractViolated &&
+      !isLimitCutCarrier(sp.sampling.limitFinish(), sp.lastFullText) &&
+      attempt < MAX_STREAM_ATTEMPTS - 1
+    ) {
       if (primarySignals.modelDegraded && ctx.deviceId) {
         await ctx.dm.retireDevice(ctx.env, ctx.deviceId).catch(() => {});
       }
@@ -1240,6 +1262,15 @@ async function retryToolTurn(
         await dm.retireDevice(env, device.id).catch(() => {});
       }
       lastResult = { ...attempt, deviceId: device.id };
+      // A cap-truncated carrier cannot improve on retry: stop the storm here.
+      if (
+        isLimitCutCarrier(
+          attempt.result.choices?.[0]?.finish_reason,
+          attempt.result.choices?.[0]?.message?.content ?? ''
+        )
+      ) {
+        return lastResult;
+      }
       // Accept when the tool contract is satisfied: a tool call, or (absent a
       // mandatory tool_choice) any non-refusal plain answer.
       if (!violatesToolContract(req, attempt.result, attempt.usedWebSearch)) {
@@ -1872,13 +1903,22 @@ export function createApp(options?: AppOptions) {
           throw err;
         }
         // The anonymous upstream signals an unusable model by answering
-        // prepare with HTTP 200 but no conduit_token. Every device hits the
-        // same business-level rejection (it is a property of the model, not
-        // the device), so this is the caller's fault: surface 400, not 500.
+        // prepare with HTTP 200 but no conduit_token. That is not always a
+        // property of the model: under concurrency the same pooled device is
+        // shared by in-flight requests, and a device that just served a
+        // prepare can transiently answer with an empty token even for a valid
+        // model (#75). Treat it as this attempt's failure and rotate to the
+        // next device (LRU) within the existing MAX_ATTEMPTS budget; only
+        // report "model does not exist" when every attempt has failed. A
+        // non-ok status ("error") is a genuine upstream failure and still
+        // surfaces as 500 immediately.
         if (/empty conduit_token \(status="ok"\)/.test(msg)) {
           err = new StatusError('prepare', 400, msg);
           Object.assign(err, { model });
           lastError = err;
+          if (attempt < MAX_ATTEMPTS - 1) {
+            continue;
+          }
           throw err;
         }
         throw err;
@@ -1952,7 +1992,14 @@ export function createApp(options?: AppOptions) {
       let result = first.result;
       let activeDeviceId = selectedDeviceId;
       let finalSignals: UpstreamTurnSignals = first;
-      if (hasTools && violatesToolContract(req, result, first.usedWebSearch)) {
+      if (
+        hasTools &&
+        violatesToolContract(req, result, first.usedWebSearch) &&
+        !isLimitCutCarrier(
+          first.result.choices?.[0]?.finish_reason,
+          first.result.choices?.[0]?.message?.content ?? ''
+        )
+      ) {
         if (first.modelDegraded && selectedDeviceId) {
           await dm.retireDevice(c.env, selectedDeviceId).catch(() => {});
         }
